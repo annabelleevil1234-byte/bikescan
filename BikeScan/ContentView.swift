@@ -34,16 +34,29 @@ struct ServiceInfo: Identifiable {
 @MainActor
 final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
 
+    // Nordic UART service used by the Yamaha CCU
+    static let uartService = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+    static let uartRX = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"   // phone -> bike (write)
+    static let uartTX = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"   // bike -> phone (notify)
+
     @Published var state: CBManagerState = .unknown
     @Published var devices: [DiscoveredDevice] = []
     @Published var isScanning = false
     @Published var connectedID: UUID?
     @Published var services: [ServiceInfo] = []
     @Published var log: [String] = []
+    @Published var sendText = "00"
+    @Published var autoReconnect = true
+    @Published var keepAlive = true
+    @Published var lastError = ""
 
     private var central: CBCentralManager!
     private var connected: CBPeripheral?
     private var charByID: [String: CBCharacteristic] = [:]
+    private var txChar: CBCharacteristic?
+    private var lastDevice: DiscoveredDevice?
+    private var keepAliveTimer: Timer?
+    private var reconnectPending = false
 
     override init() {
         super.init()
@@ -74,6 +87,8 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         charByID.removeAll()
         connectedID = nil
         connected = nil
+        lastDevice = nil
+        stopKeepAlive()
         note("Scan started")
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         isScanning = true
@@ -97,10 +112,14 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         if let connected {
             central.cancelPeripheralConnection(connected)
         }
+        stopKeepAlive()
+        reconnectPending = false
         connected = nil
         connectedID = nil
         services.removeAll()
         charByID.removeAll()
+        txChar = nil
+        lastDevice = device
         connected = device.peripheral
         device.peripheral.delegate = self
         central.connect(device.peripheral, options: nil)
@@ -108,6 +127,9 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
     }
 
     func disconnect() {
+        lastDevice = nil
+        reconnectPending = false
+        stopKeepAlive()
         if let connected {
             central.cancelPeripheralConnection(connected)
         }
@@ -122,6 +144,65 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
     func toggleListen(id: String) {
         guard let connected, let char = charByID[id] else { return }
         connected.setNotifyValue(!char.isNotifying, for: char)
+    }
+
+    func sendTyped() {
+        send(hexOrText: sendText)
+    }
+
+    func send(hexOrText: String) {
+        guard let connected, let tx = txChar else {
+            note("Send failed: not connected to the bike data channel yet")
+            return
+        }
+        let bytes = Self.parseHex(hexOrText)
+        guard !bytes.isEmpty else {
+            note("Send failed: nothing to send. Type hex, for example 00 01 A5")
+            return
+        }
+        let type: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        connected.writeValue(bytes, for: tx, type: type)
+        note("Sent \(bytes.map { String(format: "%02X", $0) }.joined(separator: " "))")
+    }
+
+    static func parseHex(_ text: String) -> Data {
+        let clean = text.replacingOccurrences(of: "0x", with: "", options: .caseInsensitive)
+        let parts = clean.split(whereSeparator: { " ,;-:\n".contains($0) })
+        var data = Data()
+        for part in parts {
+            if part.count == 1 {
+                if let v = UInt8(String(part) + "0", radix: 16) { data.append(v) }
+            } else {
+                var i = part.startIndex
+                while i < part.endIndex {
+                    let j = part.index(i, offsetBy: 2, limitedBy: part.endIndex) ?? part.endIndex
+                    if let v = UInt8(part[i..<j], radix: 16) { data.append(v) }
+                    i = j
+                }
+            }
+        }
+        return data
+    }
+
+    // MARK: Keep-alive
+
+    private func startKeepAlive() {
+        stopKeepAlive()
+        guard keepAlive, txChar != nil else { return }
+        note("Keep-alive started (1 byte every 2 s)")
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let connected = self.connected, let tx = self.txChar else { return }
+                guard connected.state == .connected else { return }
+                let type: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+                connected.writeValue(Data([0x00]), for: tx, type: type)
+            }
+        }
+    }
+
+    private func stopKeepAlive() {
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
     }
 
     // MARK: Helpers
@@ -159,6 +240,9 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         case "180D": return "Heart Rate"
         case "1812": return "HID"
         case "1809": return "Health Thermometer"
+        case uartService: return "Yamaha UART (serial)"
+        case uartRX: return "UART RX (write to bike)"
+        case uartTX: return "UART TX (bike sends data)"
         default: return "Unknown"
         }
     }
@@ -180,6 +264,7 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         note("Bluetooth state: \(stateText)")
         if state != .poweredOn {
             isScanning = false
+            stopKeepAlive()
         }
     }
 
@@ -199,6 +284,12 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        if isScanning {
+            central.stopScan()
+            isScanning = false
+            note("Scan stopped while connected")
+        }
+        reconnectPending = false
         connectedID = peripheral.identifier
         connected = peripheral
         peripheral.delegate = self
@@ -210,14 +301,33 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         note("Could not connect: \(error?.localizedDescription ?? "unknown error")")
         connectedID = nil
         connected = nil
+        scheduleReconnect()
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        note("Disconnected from \(peripheral.name ?? "device")")
+        stopKeepAlive()
+        txChar = nil
+        let reason = error?.localizedDescription ?? "bike closed the link"
+        note("Disconnected from \(peripheral.name ?? "device") (\(reason))")
         connectedID = nil
         connected = nil
         services.removeAll()
         charByID.removeAll()
+        scheduleReconnect()
+    }
+
+    private func scheduleReconnect() {
+        guard autoReconnect, let device = lastDevice, state == .poweredOn, !reconnectPending else { return }
+        reconnectPending = true
+        note("Will reconnect in 2 s...")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.reconnectPending = false
+                guard self.autoReconnect, self.state == .poweredOn, self.connected == nil, let d = self.lastDevice else { return }
+                self.connect(d)
+            }
+        }
     }
 
     // MARK: CBPeripheralDelegate
@@ -245,6 +355,13 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         let raw = service.characteristics ?? []
         for char in raw {
             charByID[char.uuid.uuidString] = char
+            if char.uuid.uuidString == Self.uartRX {
+                txChar = char
+                note("Found write channel (RX)")
+            }
+            if char.uuid.uuidString == Self.uartTX, char.properties.contains(.notify) || char.properties.contains(.indicate) {
+                peripheral.setNotifyValue(true, for: char)
+            }
         }
         let chars = raw.map { char in
             CharacteristicInfo(
@@ -271,6 +388,9 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         }
         let hex = characteristic.value?.map { String(format: "%02X", $0) }.joined(separator: " ") ?? "empty"
         updateValue(hex, for: characteristic.uuid)
+        if characteristic.uuid.uuidString == Self.uartTX {
+            note("Bike sent: \(hex)")
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
@@ -280,6 +400,15 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         }
         updateListening(characteristic.isNotifying, for: characteristic.uuid)
         note(characteristic.isNotifying ? "Listening to \(characteristic.uuid.uuidString)" : "Stopped listening to \(characteristic.uuid.uuidString)")
+        if characteristic.isNotifying && characteristic.uuid.uuidString == Self.uartTX {
+            startKeepAlive()
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        if let error {
+            note("Send failed: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -307,6 +436,21 @@ struct ContentView: View {
                     Section("Connected: \(device.name)") {
                         Button("Disconnect", role: .destructive) {
                             scanner.disconnect()
+                        }
+                        Toggle("Auto reconnect", isOn: $scanner.autoReconnect)
+                        Toggle("Keep-alive (send 00 every 2 s)", isOn: $scanner.keepAlive)
+                            .onChange(of: scanner.keepAlive) { _, on in
+                                if on { scanner.send(hexOrText: "00") }
+                            }
+                        HStack {
+                            TextField("Hex to send, e.g. 00 01", text: $scanner.sendText)
+                                .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                                .font(.system(.body, design: .monospaced))
+                            Button("Send") {
+                                scanner.sendTyped()
+                            }
+                            .buttonStyle(.borderedProminent)
                         }
                     }
                 }
