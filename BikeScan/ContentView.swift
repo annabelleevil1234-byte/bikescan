@@ -1,6 +1,9 @@
 import SwiftUI
 import Combine
 import CoreBluetooth
+import MediaPlayer
+import UIKit
+import Darwin
 
 // MARK: - Data shown on screen
 
@@ -46,8 +49,8 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
     @Published var services: [ServiceInfo] = []
     @Published var log: [String] = []
     @Published var sendText = "00"
-    @Published var autoReconnect = true
-    @Published var keepAlive = true
+    @Published var autoReconnect = false
+    @Published var keepAlive = false
     @Published var lastError = ""
 
     private var central: CBCentralManager!
@@ -109,8 +112,13 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
     }
 
     func connect(_ device: DiscoveredDevice) {
-        if let connected {
-            central.cancelPeripheralConnection(connected)
+        if isScanning {
+            central.stopScan()
+            isScanning = false
+            note("Scan stopped before connect")
+        }
+        if let old = connected {
+            central.cancelPeripheralConnection(old)
         }
         stopKeepAlive()
         reconnectPending = false
@@ -120,10 +128,18 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
         charByID.removeAll()
         txChar = nil
         lastDevice = device
-        connected = device.peripheral
         device.peripheral.delegate = self
-        central.connect(device.peripheral, options: nil)
         note("Connecting to \(device.name)...")
+        // Short pause after scan stop and old-link cancel, so the bike sees a clean request.
+        let wantedID = device.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.lastDevice?.id == wantedID, self.connected == nil else { return }
+                guard let target = self.lastDevice else { return }
+                self.connected = target.peripheral
+                self.central.connect(target.peripheral, options: nil)
+            }
+        }
     }
 
     func disconnect() {
@@ -319,13 +335,14 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
     private func scheduleReconnect() {
         guard autoReconnect, let device = lastDevice, state == .poweredOn, !reconnectPending else { return }
         reconnectPending = true
-        note("Will reconnect in 2 s...")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        note("Will reconnect in 10 s...")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 self.reconnectPending = false
                 guard self.autoReconnect, self.state == .poweredOn, self.connected == nil, let d = self.lastDevice else { return }
                 self.connect(d)
+
             }
         }
     }
@@ -412,10 +429,55 @@ final class BikeScanner: NSObject, ObservableObject, @preconcurrency CBCentralMa
     }
 }
 
+// MARK: - Music controls (works with Spotify and other players)
+
+@MainActor
+final class NowPlayingController: ObservableObject {
+    // MediaRemote is an Apple system framework. Sideloaded apps can use it to send
+    // play/pause/next/previous to the app that is playing music (for example Spotify).
+    private typealias SendCommand = @convention(c) (UInt32, UnsafeMutableRawPointer?) -> Bool
+    private var sendFn: SendCommand?
+
+    @Published var status = ""
+    @Published var lastCommand = ""
+
+    init() {
+        let path = "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote"
+        if let handle = dlopen(path, RTLD_NOW), let sym = dlsym(handle, "MRMediaRemoteSendCommand") {
+            sendFn = unsafeBitCast(sym, to: SendCommand.self)
+            status = "Music control is ready. Start music in Spotify first."
+        } else {
+            status = "Music control is not available on this iOS version."
+        }
+    }
+
+    private func send(_ command: UInt32, _ name: String) {
+        guard let sendFn else {
+            lastCommand = "\(name): not available"
+            return
+        }
+        let ok = sendFn(command, nil)
+        lastCommand = ok ? "\(name): sent" : "\(name): failed"
+    }
+
+    func previous() { send(5, "Previous") }
+    func togglePlayPause() { send(2, "Play/Pause") }
+    func next() { send(4, "Next") }
+
+    func openSpotify() {
+        if let url = URL(string: "spotify://"), UIApplication.shared.canOpenURL(url) {
+            UIApplication.shared.open(url)
+        } else if let web = URL(string: "https://open.spotify.com") {
+            UIApplication.shared.open(web)
+        }
+    }
+}
+
 // MARK: - Screen
 
 struct ContentView: View {
     @StateObject private var scanner = BikeScanner()
+    @StateObject private var music = NowPlayingController()
 
     var body: some View {
         NavigationStack {
@@ -430,6 +492,48 @@ struct ContentView: View {
                     Text("Bluetooth")
                 } footer: {
                     Text("This test app shows Bluetooth Low Energy (BLE) devices only. Calls, music and volume use classic Bluetooth. Those do not appear in this list.")
+                }
+
+                Section {
+                    HStack(spacing: 12) {
+                        Button {
+                            music.previous()
+                        } label: {
+                            Label("Previous", systemImage: "backward.fill")
+                                .labelStyle(.iconOnly)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            music.togglePlayPause()
+                        } label: {
+                            Label("Play / Pause", systemImage: "playpause.fill")
+                                .labelStyle(.iconOnly)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            music.next()
+                        } label: {
+                            Label("Next", systemImage: "forward.fill")
+                                .labelStyle(.iconOnly)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 4)
+                    Button("Open Spotify") {
+                        music.openSpotify()
+                    }
+                    if !music.lastCommand.isEmpty {
+                        Text(music.lastCommand).font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Music (Spotify)")
+                } footer: {
+                    Text(music.status + " Turn the volume up on the phone before you test.")
                 }
 
                 if let id = scanner.connectedID, let device = scanner.devices.first(where: { $0.id == id }) {
